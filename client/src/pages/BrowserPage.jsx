@@ -375,6 +375,8 @@ export function BrowserPage({
   const overflowMenuRef = useRef(null);
   const [passwordSavePrompt, setPasswordSavePrompt] = useState(null);
   const [embeddedAuthBlockInfo, setEmbeddedAuthBlockInfo] = useState(null); // { tabId, url, provider }
+  const [externalAuthHandoffInfo, setExternalAuthHandoffInfo] = useState(null); // { tabId, webContentsId, url, sourceUrl, provider, blankTab }
+  const [dismissedLoginBannerUrl, setDismissedLoginBannerUrl] = useState('');
   const [snapshotSourceDataUrl, setSnapshotSourceDataUrl] = useState('');
   const [isCapturingSnapshot, setIsCapturingSnapshot] = useState(false);
   const [cancelGuidePinOpen, setCancelGuidePinOpen] = useState(false);
@@ -401,6 +403,37 @@ export function BrowserPage({
       return String(raw || '').toLowerCase().replace(/^www\./, '').split('/')[0];
     }
   };
+
+  const isGeneralSiteLoginUrl = (raw) => {
+    try {
+      if (!raw || !/^https?:\/\//i.test(raw)) return false;
+      const u = new URL(raw);
+      const host = u.hostname.toLowerCase();
+      const pathname = (u.pathname || '').toLowerCase();
+      if (host === 'localhost' || host === '127.0.0.1') return false;
+      if (/logout|signout|sign_out/i.test(pathname)) return false;
+      if (
+        host === 'accounts.google.com' ||
+        /^(?:accounts|signin|login|auth|sso)\./i.test(host) ||
+        /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(?:login|signin|sign-in|log-in|auth\/login|auth\/signin|ap\/signin|u\/login|account\/login|users\/sign_in)\b/i.test(
+          pathname
+        ) ||
+        /\/o\/oauth|\/oauth2?\b|\/authorize\b/i.test(pathname + (u.search || ''))
+      ) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
+  useEffect(() => {
+    const mode = browserSettings?.externalAuthHandoff || 'oauth';
+    if (window.klarityDesktop?.updateBrowserPrefs) {
+      window.klarityDesktop.updateBrowserPrefs({ externalAuthHandoff: mode }).catch(() => {});
+    }
+  }, [browserSettings?.externalAuthHandoff]);
 
   const deriveServiceName = (hostname) => {
     const clean = normalizeSiteHost(hostname);
@@ -656,6 +689,51 @@ export function BrowserPage({
             } catch {}
           }
           onShowToast?.('Sign-in window closed — refreshing page with updated session.');
+        })
+      );
+    }
+
+    if (window.klarityDesktop.onBrowserExternalAuthHandoff) {
+      unsubs.push(
+        window.klarityDesktop.onBrowserExternalAuthHandoff((payload) => {
+          if (!payload?.url) return;
+          let targetTabId = activeTabIdRef.current;
+          if (payload.webContentsId != null) {
+            for (const [id, wv] of Object.entries(webviewRefs.current)) {
+              try {
+                if (wv && typeof wv.getWebContentsId === 'function' && wv.getWebContentsId() === payload.webContentsId) {
+                  targetTabId = id;
+                  break;
+                }
+              } catch {}
+            }
+          }
+          delete pendingNavUrlRef.current[targetTabId];
+          const targetWv = webviewRefs.current[targetTabId];
+          let currentWvUrl = '';
+          let canGoBack = false;
+          try {
+            currentWvUrl = targetWv?.getURL?.() || '';
+            canGoBack = Boolean(targetWv?.canGoBack?.());
+          } catch {}
+          const isBlankTab = !canGoBack && (!currentWvUrl || currentWvUrl === 'about:blank');
+
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.id === targetTabId ? { ...t, isLoading: false } : t
+            )
+          );
+          setExternalAuthHandoffInfo({
+            tabId: targetTabId,
+            webContentsId: payload.webContentsId,
+            url: payload.url,
+            sourceUrl: payload.sourceUrl || '',
+            provider: payload.provider || 'Account',
+            trigger: payload.trigger || 'navigate',
+            blankTab: isBlankTab,
+            timestamp: Date.now()
+          });
+          onShowToast?.(`Opened ${payload.provider || 'account'} sign-in in your default browser.`);
         })
       );
     }
@@ -1817,13 +1895,30 @@ export function BrowserPage({
       if (navUrl) {
         applyYouTubeEnhancements(tabId, navUrl);
         if (/accounts\.google\.com\/.*(?:rejected|disallowed_useragent|denied)/i.test(navUrl)) {
-          setEmbeddedAuthBlockInfo({
-            tabId,
-            url: 'https://accounts.google.com',
-            provider: 'Google'
-          });
-        } else if (embeddedAuthBlockInfo?.tabId === tabId && !/accounts\.google\.com/i.test(navUrl)) {
-          setEmbeddedAuthBlockInfo(null);
+          const fallbackUrl = 'https://accounts.google.com';
+          if (browserSettingsRef.current?.externalAuthHandoff !== 'inline' && window.klarityDesktop?.openExternalUrl) {
+            window.klarityDesktop.openExternalUrl(fallbackUrl).catch(() => {});
+            setExternalAuthHandoffInfo({
+              tabId,
+              url: fallbackUrl,
+              sourceUrl: navUrl,
+              provider: 'Google',
+              trigger: 'blocked',
+              blankTab: false,
+              timestamp: Date.now()
+            });
+          } else {
+            setEmbeddedAuthBlockInfo({
+              tabId,
+              url: fallbackUrl,
+              provider: 'Google'
+            });
+          }
+        } else if (!/accounts\.google\.com/i.test(navUrl)) {
+          setEmbeddedAuthBlockInfo((prev) => (prev && prev.tabId === tabId ? null : prev));
+        }
+        if (!isGeneralSiteLoginUrl(navUrl) && navUrl !== 'about:blank') {
+          setExternalAuthHandoffInfo((prev) => (prev && prev.tabId === tabId && !prev.blankTab ? null : prev));
         }
       }
       if (tabId === activeTabIdRef.current) {
@@ -1872,11 +1967,31 @@ export function BrowserPage({
         }
       } else if (e?.channel === 'klarity:embedded-auth-blocked') {
         const info = Array.isArray(e.args) ? e.args[0] : null;
-        setEmbeddedAuthBlockInfo({
-          tabId,
-          url: info?.url || webview.getURL() || 'https://accounts.google.com',
-          provider: info?.provider || 'Google'
-        });
+        const targetUrl = info?.url || webview.getURL() || 'https://accounts.google.com';
+        if (browserSettingsRef.current?.externalAuthHandoff !== 'inline' && window.klarityDesktop?.openExternalUrl) {
+          window.klarityDesktop.openExternalUrl(targetUrl).catch(() => {});
+          let wcId = null;
+          try {
+            wcId = webview.getWebContentsId?.() ?? null;
+          } catch {}
+          setExternalAuthHandoffInfo({
+            tabId,
+            webContentsId: wcId,
+            url: targetUrl,
+            sourceUrl: targetUrl,
+            provider: info?.provider || 'Google',
+            trigger: 'blocked',
+            blankTab: false,
+            timestamp: Date.now()
+          });
+          onShowToast?.(`Opened ${info?.provider || 'Google'} sign-in in your default browser.`);
+        } else {
+          setEmbeddedAuthBlockInfo({
+            tabId,
+            url: targetUrl,
+            provider: info?.provider || 'Google'
+          });
+        }
       } else if (e?.channel === 'klarity:guest-mouse-nav') {
         const info = Array.isArray(e.args) ? e.args[0] : null;
         if (tabId === activeTabIdRef.current && (info?.direction === 'back' || info?.direction === 'forward')) {
@@ -1906,6 +2021,8 @@ export function BrowserPage({
     });
     setIsAddressDropdownOpen(false);
     setAddressDropdownIndex(-1);
+    setExternalAuthHandoffInfo((prev) => (prev && prev.tabId === targetTabId ? null : prev));
+    setEmbeddedAuthBlockInfo((prev) => (prev && prev.tabId === targetTabId ? null : prev));
 
     if (isNewTabUrl(target)) {
       if (targetTabId === activeTabId) {
@@ -4185,66 +4302,141 @@ export function BrowserPage({
         />
       )}
 
-      {/* Clean Sign-In Fallback Banner when a provider restricts embedded views */}
-      {!isNewTabUrl(activeTab?.url) &&
-        (embeddedAuthBlockInfo?.tabId === activeTabId ||
-          /accounts\.google\.com/i.test(activeTab?.url || '')) && (
+      {/* Clean Default-Browser Sign-In Handoff & Login Helper Banner */}
+      {(() => {
+        const isActiveHandoff = externalAuthHandoffInfo?.tabId === activeTabId;
+        const isActiveBlocked = embeddedAuthBlockInfo?.tabId === activeTabId;
+        const activeUrl = activeTab?.url || '';
+        const isLoginPagePrompt =
+          !isNewTabUrl(activeUrl) &&
+          browserSettings?.externalAuthHandoff !== 'inline' &&
+          dismissedLoginBannerUrl !== activeUrl &&
+          isGeneralSiteLoginUrl(activeUrl);
+
+        if (!isActiveHandoff && !isActiveBlocked && !isLoginPagePrompt) return null;
+
+        const targetSignInUrl = isActiveHandoff
+          ? externalAuthHandoffInfo.url
+          : isActiveBlocked
+          ? (activeUrl || embeddedAuthBlockInfo?.url || 'https://accounts.google.com')
+          : activeUrl;
+        const providerLabel = isActiveHandoff
+          ? externalAuthHandoffInfo.provider
+          : isActiveBlocked
+          ? (embeddedAuthBlockInfo?.provider || 'Google')
+          : normalizeSiteHost(activeUrl) || 'this website';
+
+        return (
           <div className="shrink-0 w-full bg-[var(--surface)] border-b border-[var(--line)] px-3 sm:px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs z-40">
             <div className="flex items-center gap-2 min-w-0">
               <ShieldAlert className="w-4 h-4 text-[var(--brand)] shrink-0" />
               <span className="text-[var(--ink)] font-medium">
-                {embeddedAuthBlockInfo?.tabId === activeTabId
-                  ? 'Google blocked sign-in inside the embedded tab. Continue in a dedicated Sign-In Window (shares browser cookies) or System Browser:'
-                  : 'Trouble signing into Google here? Open in a dedicated Sign-In Window to share your session cleanly:'}
+                {isActiveHandoff
+                  ? `${providerLabel} sign-in opened in your default browser to avoid embedded browser sign-in errors.`
+                  : isActiveBlocked
+                  ? `${providerLabel} blocked sign-in here. Continue in your default browser:`
+                  : `Signing in on ${providerLabel}? Open sign-in in your default browser to avoid Google sign-in errors:`}
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              {window.klarityDesktop?.openBrowserAuthWindow && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (window.klarityDesktop?.openExternalUrl) {
+                    window.klarityDesktop.openExternalUrl(targetSignInUrl);
+                  } else {
+                    window.open(targetSignInUrl, '_blank', 'noopener,noreferrer');
+                  }
+                  onShowToast?.(`Opened ${providerLabel} sign-in in your default browser.`);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-[var(--brand)] hover:bg-[var(--brand-hover)] text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <span>{isActiveHandoff ? 'Open Default Browser Again' : 'Open in Default Browser'}</span>
+                <ExternalLink className="w-3 h-3" />
+              </button>
+              {isActiveHandoff && externalAuthHandoffInfo?.url && window.klarityDesktop?.allowInlineAuthOnce && (
                 <button
                   type="button"
-                  onClick={() => {
-                    const target = activeTab?.url || embeddedAuthBlockInfo?.url || 'https://accounts.google.com';
-                    window.klarityDesktop.openBrowserAuthWindow(target);
-                    onShowToast?.('Opened Sign-In Window — complete sign-in and close it to refresh.');
+                  onClick={async () => {
+                    const urlToTry = externalAuthHandoffInfo.url;
+                    const wcId = externalAuthHandoffInfo.webContentsId;
+                    setExternalAuthHandoffInfo(null);
+                    try {
+                      if (wcId != null) await window.klarityDesktop.allowInlineAuthOnce(wcId);
+                    } catch {}
+                    navigateTo(urlToTry, activeTabId);
                   }}
-                  className="px-3 py-1.5 rounded-lg bg-[var(--brand)] hover:bg-[var(--brand-hover)] text-white font-semibold cursor-pointer transition-colors"
+                  className="px-2.5 py-1.5 rounded-lg bg-[var(--surface-subtle)] hover:bg-[var(--surface-hover)] text-[var(--ink)] border border-[var(--line)] font-semibold cursor-pointer transition-colors"
                 >
-                  Open Sign-In Window
+                  Try Here Instead
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => {
-                  const target = activeTab?.url || embeddedAuthBlockInfo?.url || 'https://accounts.google.com';
-                  if (window.klarityDesktop?.openExternalUrl) {
-                    window.klarityDesktop.openExternalUrl(target);
-                  } else {
-                    window.open(target, '_blank', 'noopener,noreferrer');
-                  }
+                  if (isActiveHandoff) setExternalAuthHandoffInfo(null);
+                  if (isActiveBlocked) setEmbeddedAuthBlockInfo(null);
+                  if (isLoginPagePrompt) setDismissedLoginBannerUrl(activeUrl);
                 }}
-                className="px-2.5 py-1.5 rounded-lg bg-[var(--surface-subtle)] hover:bg-[var(--surface-hover)] text-[var(--ink)] border border-[var(--line)] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                aria-label="Dismiss sign-in helper"
+                className="p-1 rounded-lg text-[var(--muted)] hover:text-[var(--ink)] cursor-pointer"
               >
-                <span>System Browser</span>
-                <ExternalLink className="w-3 h-3" />
+                <X className="w-3.5 h-3.5" />
               </button>
-              {embeddedAuthBlockInfo?.tabId === activeTabId && (
-                <button
-                  type="button"
-                  onClick={() => setEmbeddedAuthBlockInfo(null)}
-                  aria-label="Dismiss sign-in helper"
-                  className="p-1 rounded-lg text-[var(--muted)] hover:text-[var(--ink)] cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              )}
             </div>
           </div>
-        )}
+        );
+      })()}
 
       {/* 3. MULTI-TAB BROWSER CONTENT CANVAS + INTEGRATED BROWSER AI SIDEBAR */}
       <div className="flex-1 w-full relative bg-[var(--surface)] min-h-0 h-full overflow-hidden flex flex-row">
         {/* Webviews and New Tab Pages */}
         <div ref={browserViewportRef} className="flex-1 min-w-0 h-full relative overflow-hidden">
+          {externalAuthHandoffInfo?.tabId === activeTabId && externalAuthHandoffInfo?.blankTab && !isNewTabUrl(activeTab?.url) && (
+            <div className="absolute inset-0 z-[25] bg-[var(--bg)] flex items-center justify-center p-6">
+              <div className="max-w-md w-full rounded-[16px] border border-[var(--line)] bg-[var(--surface)] p-6 shadow-sm flex flex-col gap-4">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-[10px] bg-[var(--brand-soft)] text-[var(--brand)] flex items-center justify-center shrink-0">
+                    <ExternalLink className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <h3 className="text-[17px] font-semibold text-[var(--ink)]">
+                      Sign-in opened in your default browser
+                    </h3>
+                    <p className="text-[13px] text-[var(--muted)] mt-1 leading-relaxed">
+                      Klarity sent this {externalAuthHandoffInfo.provider || 'account'} sign-in to your default browser so you won&apos;t hit Google&apos;s embedded-browser sign-in error.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (window.klarityDesktop?.openExternalUrl) {
+                        window.klarityDesktop.openExternalUrl(externalAuthHandoffInfo.url);
+                      } else {
+                        window.open(externalAuthHandoffInfo.url, '_blank', 'noopener,noreferrer');
+                      }
+                    }}
+                    className="px-3.5 py-2 rounded-[10px] bg-[var(--brand)] hover:bg-[var(--brand-hover)] text-white text-[13px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <span>Open Default Browser Again</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExternalAuthHandoffInfo(null);
+                      navigateTo(NEW_TAB_URL, activeTabId);
+                    }}
+                    className="px-3.5 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--surface-subtle)] hover:bg-[var(--surface-hover)] text-[var(--ink)] text-[13px] font-semibold cursor-pointer transition-colors"
+                  >
+                    Back to New Tab
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
           {snapshotSourceDataUrl && (
             <BrowserSnapshotOverlay
               sourceDataUrl={snapshotSourceDataUrl}

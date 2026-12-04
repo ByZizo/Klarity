@@ -71,7 +71,8 @@ export const DEFAULT_BROWSER_SETTINGS = {
   historyEnabled: true,
   recentSearchesEnabled: true,
   offerToSavePasswords: true,
-  neverSavePasswordDomains: []
+  neverSavePasswordDomains: [],
+  externalAuthHandoff: 'oauth' // 'oauth' | 'all_logins' | 'inline'
 };
 
 export const NEW_TAB_URL = 'klarity://newtab';

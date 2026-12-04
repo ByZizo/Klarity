@@ -574,6 +574,25 @@ export default function BrowserSettingsPanel({
 
       return (
         <div className="flex flex-col gap-5">
+          <SettingGroupCard title="Sign-In & Default Browser">
+            <SettingRow
+              htmlFor="bs-external-auth-handoff"
+              label="Open account sign-in in default browser"
+              description="Sends account sign-ins to your default browser (Chrome, Edge, Safari) to bypass Google embedded-browser sign-in blocks."
+            >
+              <select
+                id="bs-external-auth-handoff"
+                value={browserSettings?.externalAuthHandoff || 'oauth'}
+                onChange={(e) => patchSettings({ externalAuthHandoff: e.target.value })}
+                className="bg-[var(--surface)] border border-[var(--line)] rounded-[8px] px-3 py-1.5 text-[13px] font-medium text-[var(--ink)] cursor-pointer max-w-[240px]"
+              >
+                <option value="oauth">Google &amp; OAuth sign-ins (Recommended)</option>
+                <option value="all_logins">All website login pages</option>
+                <option value="inline">Stay inside Klarity Browser</option>
+              </select>
+            </SettingRow>
+          </SettingGroupCard>
+
           <SettingGroupCard title="Passwords & Vault">
             <SettingRow
               htmlFor="bs-offer-save-passwords"

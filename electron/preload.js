@@ -55,7 +55,14 @@ const desktopBridge = {
     return () => ipcRenderer.removeListener('klarity:adblock-stats', handler);
   },
   openBrowserAuthWindow: (url) => ipcRenderer.invoke('klarity:browser-open-auth-window', url),
+  allowInlineAuthOnce: (webContentsId) => ipcRenderer.invoke('klarity:browser-allow-inline-auth', webContentsId),
   openExternalUrl: (url) => ipcRenderer.invoke('klarity:browser-open-external', url),
+  onBrowserExternalAuthHandoff: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('klarity:browser-external-auth-handoff', handler);
+    return () => ipcRenderer.removeListener('klarity:browser-external-auth-handoff', handler);
+  },
   captureViewportRect: (rect) => ipcRenderer.invoke('klarity:browser-capture-rect', rect),
   copyImageDataUrl: (dataUrl) => ipcRenderer.invoke('klarity:browser-copy-image-data-url', dataUrl),
   onBrowserOpenTab: (callback) => {

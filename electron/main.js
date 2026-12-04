@@ -648,7 +648,8 @@ let browserRuntimePrefs = {
   doNotTrack: false,
   cookiePolicy: 'allow',
   downloadPath: app.getPath('downloads'),
-  askWhereToSave: false
+  askWhereToSave: false,
+  externalAuthHandoff: 'oauth' // 'oauth' | 'all_logins' | 'inline'
 };
 const browserPrefsFile = path.join(app.getPath('userData'), 'browser_prefs.json');
 try {
@@ -1593,26 +1594,138 @@ ipcMain.handle('klarity:set-theme-source', (_e, mode) => {
   }
 });
 
-function isOAuthOrPopupUrl(rawUrl, disposition) {
-  if (!rawUrl) return false;
-  if (disposition === 'new-window') return true;
+const tempInlineAuthBypassMap = new Map(); // webContentsId -> expiry timestamp
+const recentExternalAuthHandoffMap = new Map(); // webContentsId -> { url, at }
+
+function classifyAuthSignInUrl(rawUrl) {
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return null;
   try {
     const u = new URL(rawUrl);
     const host = u.hostname.toLowerCase();
-    const full = (u.hostname + u.pathname + u.search).toLowerCase();
+    const pathname = (u.pathname || '').toLowerCase();
+    const search = (u.search || '').toLowerCase();
+    const full = host + pathname + search;
+
+    // Never intercept Klarity's own local endpoints or explicit sign-out links
+    if (host === 'localhost' || host === '127.0.0.1') return null;
+    if (/logout|signout|sign_out|\/revoke\b/i.test(pathname)) return null;
+
+    // Exclude passive Google/YouTube cookie/frame checks
     if (
-      host === 'accounts.google.com' ||
-      host.endsWith('.google.com') && /\/o\/oauth|\/signin|\/v3\/signin|\/servicelogin/i.test(u.pathname) ||
-      host === 'login.microsoftonline.com' ||
-      host === 'login.live.com' ||
-      host === 'appleid.apple.com' ||
-      (host === 'github.com' && u.pathname.startsWith('/login')) ||
-      /\/oauth2?\/|\/authorize\b|\/auth\/|sso|openid/i.test(full)
+      (host === 'accounts.google.com' || host === 'accounts.youtube.com') &&
+      /checkcookie|checkconnection|setsid|listaccounts|rotating|iframe/i.test(pathname)
     ) {
+      return null;
+    }
+
+    const isGoogleAuth =
+      host === 'accounts.google.com' ||
+      (host.endsWith('.google.com') &&
+        /^\/(?:accounts|o\/oauth|signin|v3\/signin|servicelogin|accountchooser|interactivialogin)/i.test(pathname));
+
+    const isAppleAuth = host === 'appleid.apple.com' || host === 'idmsa.apple.com';
+    const isMicrosoftAuth = host === 'login.microsoftonline.com' || host === 'login.live.com';
+    const isFederatedAuth =
+      isGoogleAuth ||
+      isAppleAuth ||
+      isMicrosoftAuth ||
+      (host === 'github.com' && /^\/login\/oauth/i.test(pathname)) ||
+      host.endsWith('.auth0.com') ||
+      host.endsWith('.okta.com') ||
+      host === 'auth.openai.com' ||
+      host === 'accounts.spotify.com' ||
+      host === 'accounts.nintendo.com' ||
+      (host.endsWith('facebook.com') && (/^\/v[\d.]+\/dialog\/oauth/i.test(pathname) || /^\/login/i.test(pathname))) ||
+      /\/o\/oauth|\/oauth2?\b|\/authorize\b|\/openid\b|\/saml\b/i.test(pathname + search) ||
+      (/[?&](?:client_id|redirect_uri)=/i.test(search) && /signin|login|auth|oauth/i.test(full));
+
+    const isGeneralLogin =
+      isFederatedAuth ||
+      /^(?:accounts|signin|login|auth|sso)\./i.test(host) ||
+      /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(?:login|signin|sign-in|log-in|auth\/login|auth\/signin|ap\/signin|u\/login|account\/login|users\/sign_in)\b/i.test(
+        pathname
+      );
+
+    if (!isFederatedAuth && !isGeneralLogin) return null;
+
+    let provider = host.replace(/^www\./, '');
+    if (isGoogleAuth) provider = 'Google';
+    else if (isAppleAuth) provider = 'Apple';
+    else if (isMicrosoftAuth) provider = 'Microsoft';
+
+    return {
+      isOAuth: isFederatedAuth,
+      isGeneralLogin,
+      provider,
+      url: u.toString()
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isOAuthOrPopupUrl(rawUrl, disposition) {
+  if (!rawUrl) return false;
+  const classified = classifyAuthSignInUrl(rawUrl);
+  if (classified?.isOAuth) return true;
+  if (disposition === 'new-window' && classified?.isGeneralLogin) return true;
+  try {
+    const u = new URL(rawUrl);
+    const full = (u.hostname + u.pathname + u.search).toLowerCase();
+    if (/\/oauth2?\/|\/authorize\b|\/auth\/|sso|openid/i.test(full)) {
       return true;
     }
   } catch {}
   return false;
+}
+
+function shouldHandoffAuthExternally(contents, targetUrl, { isMainFrame = true, isPopup = false } = {}) {
+  if (!isMainFrame && !isPopup) return null;
+  const mode = browserRuntimePrefs.externalAuthHandoff || 'oauth';
+  if (mode === 'inline') return null;
+
+  const bypassExpiry = tempInlineAuthBypassMap.get(contents.id) || 0;
+  if (bypassExpiry > Date.now()) return null;
+
+  const classified = classifyAuthSignInUrl(targetUrl);
+  if (!classified) return null;
+
+  if (classified.isOAuth) return classified;
+  if (isPopup && classified.isGeneralLogin) return classified;
+  if (mode === 'all_logins' && classified.isGeneralLogin && isMainFrame) return classified;
+
+  return null;
+}
+
+function handoffAuthToExternalBrowser(contents, targetUrl, classified, trigger = 'navigate') {
+  if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) return;
+  let sourceUrl = '';
+  try {
+    sourceUrl = contents.getURL() || '';
+  } catch {}
+
+  const now = Date.now();
+  const prev = recentExternalAuthHandoffMap.get(contents.id);
+  const isDuplicateBurst = prev && now - prev.at < 2200 && (prev.url === targetUrl || prev.provider === classified?.provider);
+  recentExternalAuthHandoffMap.set(contents.id, {
+    url: targetUrl,
+    provider: classified?.provider || '',
+    at: now
+  });
+
+  if (!isDuplicateBurst) {
+    shell.openExternal(targetUrl).catch(() => {});
+  }
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('klarity:browser-external-auth-handoff', {
+      webContentsId: contents.id,
+      url: targetUrl,
+      sourceUrl,
+      provider: classified?.provider || 'Account',
+      trigger
+    });
+  }
 }
 
 function openBrowserAuthWindow(targetUrl) {
@@ -1692,6 +1805,14 @@ ipcMain.handle('klarity:browser-open-auth-window', (_e, url) => {
   return openBrowserAuthWindow(url);
 });
 
+ipcMain.handle('klarity:browser-allow-inline-auth', (_e, webContentsId) => {
+  if (Number.isFinite(Number(webContentsId))) {
+    tempInlineAuthBypassMap.set(Number(webContentsId), Date.now() + 20000);
+    return { ok: true };
+  }
+  return { ok: false };
+});
+
 ipcMain.handle('klarity:browser-open-external', async (_e, url) => {
   if (!url || !/^https?:\/\//i.test(String(url))) {
     return { ok: false, error: 'Invalid URL' };
@@ -1744,7 +1865,7 @@ ipcMain.handle('klarity:browser-copy-image-data-url', (_e, dataUrl) => {
   }
 });
 
-// Ensure embedded <webview> instances use a standard desktop UA and support OAuth popups + target=_blank tabs cleanly
+// Ensure embedded <webview> instances use a standard desktop UA and hand off Google / OAuth sign-ins to default system browser
 app.on('web-contents-created', (_event, contents) => {
   if (contents.getType() === 'webview') {
     contents.setUserAgent(STANDARD_BROWSER_UA);
@@ -1753,11 +1874,41 @@ app.on('web-contents-created', (_event, contents) => {
         contents.setUserAgent(STANDARD_BROWSER_UA);
       } catch {}
     });
+    contents.on('destroyed', () => {
+      tempInlineAuthBypassMap.delete(contents.id);
+      recentExternalAuthHandoffMap.delete(contents.id);
+    });
+
+    const handleNavigationHandoff = (details, trigger) => {
+      if (!details || details.isMainFrame === false || !details.url) return;
+      const handoffMatch = shouldHandoffAuthExternally(contents, details.url, {
+        isMainFrame: true,
+        isPopup: false
+      });
+      if (handoffMatch) {
+        details.preventDefault();
+        handoffAuthToExternalBrowser(contents, details.url, handoffMatch, trigger);
+      }
+    };
+
+    contents.on('will-navigate', (details) => handleNavigationHandoff(details, 'navigate'));
+    contents.on('will-redirect', (details) => handleNavigationHandoff(details, 'redirect'));
+
     contents.setWindowOpenHandler(({ url, disposition }) => {
       if (!url || !/^https?:\/\//i.test(url)) {
         return { action: 'deny' };
       }
-      // Allow real OAuth / sign-in popups in a child BrowserWindow sharing persist:klarity_browser so window.opener works
+
+      const handoffMatch = shouldHandoffAuthExternally(contents, url, {
+        isMainFrame: true,
+        isPopup: true
+      });
+      if (handoffMatch) {
+        handoffAuthToExternalBrowser(contents, url, handoffMatch, 'popup');
+        return { action: 'deny' };
+      }
+
+      // If user explicitly opted out of external browser handoff, keep OAuth popups in a child BrowserWindow
       if (isOAuthOrPopupUrl(url, disposition)) {
         return {
           action: 'allow',
